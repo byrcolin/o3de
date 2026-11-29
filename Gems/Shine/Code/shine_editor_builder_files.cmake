@@ -11,4 +11,6 @@ set(FILES
     Pipeline/ShineBuilder/ShineBuilderComponent.cpp
     Pipeline/ShineBuilder/UiCanvasBuilderWorker.h
     Pipeline/ShineBuilder/UiCanvasBuilderWorker.cpp
+    Pipeline/ShineBuilder/UiPrefabBuilderWorker.h
+    Pipeline/ShineBuilder/UiPrefabBuilderWorker.cpp
 )

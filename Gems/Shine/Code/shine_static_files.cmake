@@ -17,6 +17,7 @@ set(FILES
     Include/Shine/UiSerializeHelpers.h
     Include/Shine/UiComponentTypes.h
     Include/Shine/UiEntityContext.h
+    Include/Shine/UiPrefabFile.h
     Include/Shine/UiEditorDLLBus.h
     Include/Shine/UiRenderFormats.h
     Include/Shine/Animation/IUiAnimation.h
@@ -125,6 +126,7 @@ set(FILES
     Source/UiCanvasFileObject.h
     Source/UiCanvasManager.cpp
     Source/UiCanvasManager.h
+    Source/UiPrefabFile.cpp
     Source/UiPrefabInstance.cpp
     Source/UiPrefabInstance.h
     Source/UiCheckboxComponent.cpp

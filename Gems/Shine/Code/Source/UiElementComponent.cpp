@@ -1344,9 +1344,9 @@ void UiElementComponent::Reflect(AZ::ReflectContext* context)
             ->Field("SortIndex", &ChildEntityIdOrderEntry::m_sortIndex);
 
         serializeContext->Class<UiElementComponent, AZ::Component>()
-            ->Version(3, &VersionConverter)
+            ->Version(4, &VersionConverter)
             ->EventHandler<ChildOrderSerializationEvents>()
-            ->Field("Id", &UiElementComponent::m_elementId)
+            ->Field("ElementId", &UiElementComponent::m_elementId)
             ->Field("IsEnabled", &UiElementComponent::m_isEnabled)
             ->Field("IsVisibleInEditor", &UiElementComponent::m_isVisibleInEditor)
             ->Field("IsSelectableInEditor", &UiElementComponent::m_isSelectableInEditor)
@@ -1903,6 +1903,17 @@ bool UiElementComponent::VersionConverter(AZ::SerializeContext& context,
         // No need to actually convert anything because the CanvasFileObject takes care of it
         // But it makes sense to bump the version number because m_children is now a container
         // of EntityId rather than Entity*
+    }
+
+    // conversion from version 3 to 4:
+    //      the element id field "Id" is renamed "ElementId". In JSON (.uiprefab) the fields of the AZ::Component base
+    //      class sit next to the component's own, and the component id is also called "Id".
+    if (classElement.GetVersion() < 4)
+    {
+        if (AZ::SerializeContext::DataElementNode* elementIdNode = classElement.FindSubElement(AZ_CRC_CE("Id")))
+        {
+            elementIdNode->SetName("ElementId");
+        }
     }
 
     // conversion from version 2 to 3:

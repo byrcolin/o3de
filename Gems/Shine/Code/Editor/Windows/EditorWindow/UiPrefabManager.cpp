@@ -24,12 +24,13 @@
 #include <AzQtComponents/Components/Widgets/FileDialog.h>
 #include <Shine/Bus/UiCanvasBus.h>
 #include <Shine/Bus/UiElementBus.h>
+#include <Shine/UiPrefabFile.h>
 
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QString>
 
-static const char* s_uiPrefabExtension = "uiprefab";
+static const char* s_uiPrefabExtension = UiPrefabFile::Extension;
 static const char* s_uiPrefabFileFilter = "UI Prefab Files (*.uiprefab)";
 static const char* s_uiPrefabDirectory = "UI/Prefabs";
 
@@ -70,32 +71,22 @@ void UiPrefabManager::InstantiateUsingBrowser(HierarchyWidget* hierarchy)
 
 void UiPrefabManager::InstantiatePrefab(const AZStd::string& prefabPath, HierarchyWidget* hierarchy)
 {
-    // Read the file
-    AZ::IO::SystemFile file;
-    if (!file.Open(prefabPath.c_str(), AZ::IO::SystemFile::SF_OPEN_READ_ONLY))
+    auto loadResult = UiPrefabFile::LoadFromFile(prefabPath.c_str());
+    if (!loadResult)
     {
         QMessageBox::warning(
             m_editorWindow,
             QObject::tr("Error"),
-            QObject::tr("Failed to open UI prefab file:\n%1").arg(prefabPath.c_str()));
+            QObject::tr("Failed to load UI prefab:\n%1").arg(loadResult.GetError().c_str()));
         return;
     }
 
-    AZ::IO::SizeType fileSize = file.Length();
-    if (fileSize == 0)
+    // The command can redo the instantiation, so it keeps the prefab's entities until it is destroyed
+    auto prefabEntities = AZStd::make_shared<AZStd::vector<AZStd::unique_ptr<AZ::Entity>>>();
+    for (AZ::Entity* entity : loadResult.GetValue())
     {
-        file.Close();
-        QMessageBox::warning(
-            m_editorWindow,
-            QObject::tr("Error"),
-            QObject::tr("UI prefab file is empty:\n%1").arg(prefabPath.c_str()));
-        return;
+        prefabEntities->emplace_back(entity);
     }
-
-    AZStd::string xml;
-    xml.resize_no_construct(fileSize);
-    file.Read(fileSize, xml.data());
-    file.Close();
 
     // Use the same creation path as paste -- this gives us undo/redo support
     QTreeWidgetItemRawPtrQList selectedItems = hierarchy->selectedItems();
@@ -105,16 +96,24 @@ void UiPrefabManager::InstantiatePrefab(const AZStd::string& prefabPath, Hierarc
         hierarchy,
         selectedItems,
         true, // createAsChildOfSelection
-        [this, xml](HierarchyItem* parent, Shine::EntityArray& listOfNewlyCreatedTopLevelElements)
+        [this, prefabEntities, prefabPath](HierarchyItem* parent, Shine::EntityArray& listOfNewlyCreatedTopLevelElements)
         {
-            SerializeHelpers::RestoreSerializedElements(
-                m_editorWindow->GetCanvas(),
-                (parent ? parent->GetElement() : nullptr),
-                nullptr,
-                m_editorWindow->GetEntityContext(),
-                xml,
-                true, // isCopyOperation -- generates new entity IDs
-                &listOfNewlyCreatedTopLevelElements);
+            AZStd::vector<AZ::Entity*> entities;
+            for (const auto& entity : *prefabEntities)
+            {
+                entities.push_back(entity.get());
+            }
+
+            if (!SerializeHelpers::InstantiatePrefabElements(
+                    m_editorWindow->GetCanvas(),
+                    (parent ? parent->GetElement() : nullptr),
+                    nullptr,
+                    m_editorWindow->GetEntityContext(),
+                    entities,
+                    &listOfNewlyCreatedTopLevelElements))
+            {
+                AZ_Error("UiPrefabManager", false, "Failed to instantiate UI prefab '%s'.", prefabPath.c_str());
+            }
         },
         "Instantiate UI Prefab");
 }
@@ -141,16 +140,31 @@ void UiPrefabManager::CreatePrefabFromSelection(HierarchyWidget* hierarchy)
         elements.push_back(item->GetElement());
     }
 
-    // Serialize the selected elements (and their descendants) to XML
-    AZStd::string xml = SerializeHelpers::SaveElementsToXmlString(elements, true);
-    if (xml.empty())
+    // Save the selected elements and all of their descendants
+    Shine::EntityArray entitiesToSave;
+    for (AZ::Entity* element : elements)
+    {
+        entitiesToSave.push_back(element);
+        UiElementBus::Event(
+            element->GetId(),
+            &UiElementBus::Events::FindDescendantElements,
+            []([[maybe_unused]] const AZ::Entity* entity)
+            {
+                return true;
+            },
+            entitiesToSave);
+    }
+
+    auto saveResult = UiPrefabFile::SaveToString(entitiesToSave);
+    if (!saveResult)
     {
         QMessageBox::warning(
             m_editorWindow,
             QObject::tr("Error"),
-            QObject::tr("Failed to serialize selected elements."));
+            QObject::tr("Failed to serialize selected elements:\n%1").arg(saveResult.GetError().c_str()));
         return;
     }
+    const AZStd::string& json = saveResult.GetValue();
 
     // Open a save file dialog
     QString dir = FileHelpers::GetAbsoluteDir(s_uiPrefabDirectory);
@@ -193,6 +207,6 @@ void UiPrefabManager::CreatePrefabFromSelection(HierarchyWidget* hierarchy)
         return;
     }
 
-    outFile.Write(xml.data(), xml.size());
+    outFile.Write(json.data(), json.size());
     outFile.Close();
 }

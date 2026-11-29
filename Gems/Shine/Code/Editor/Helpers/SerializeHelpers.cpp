@@ -15,6 +15,9 @@
 #include <AzCore/Serialization/Utils.h>
 #include <Shine/Bus/UiElementBus.h>
 #include <Shine/Bus/UiCanvasBus.h>
+#include <Shine/UiPrefabFile.h>
+
+#include "UiSimpleEntityOwnershipService.h"
 
 #include <QMessageBox>
 #include <QApplication>
@@ -22,6 +25,18 @@
 namespace SerializeHelpers
 {
     bool s_initializedReflection = false;
+
+    // Shared tail of RestoreSerializedElements and InstantiatePrefabElements: put the created entities in the
+    // context, fix them up, and parent the top-level ones
+    void AddCreatedElements(
+        AZ::EntityId canvasEntityId,
+        AZ::Entity* parent,
+        AZ::Entity* insertBefore,
+        UiEditorEntityContext* entityContext,
+        const Shine::EntityArray& listOfNewlyCreatedTopLevelElements,
+        const Shine::EntityArray& listOfAllCreatedEntities,
+        bool isCopyOperation,
+        Shine::EntityArray* cumulativeListOfCreatedEntities);
 
     //! Simple helper class for serializing a vector of entities and their child entities.
     //! This is only serialized for the undo system
@@ -92,6 +107,47 @@ namespace SerializeHelpers
             return;
         }
 
+        AddCreatedElements(
+            canvasEntityId, parent, insertBefore, entityContext, listOfNewlyCreatedTopLevelElements, listOfAllCreatedEntities,
+            isCopyOperation, cumulativeListOfCreatedEntities);
+    }
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+    bool InstantiatePrefabElements(
+        AZ::EntityId canvasEntityId,
+        AZ::Entity* parent,
+        AZ::Entity* insertBefore,
+        UiEditorEntityContext* entityContext,
+        const AZStd::vector<AZ::Entity*>& prefabEntities,
+        Shine::EntityArray* cumulativeListOfCreatedEntities)
+    {
+        // Clone the prefab's entities as one group so they get new ids and the references between them are kept
+        AzFramework::EntityList createdEntities;
+        if (!UiEntityCloneContainer::CloneEntities(prefabEntities, createdEntities) || createdEntities.empty())
+        {
+            return false;
+        }
+
+        Shine::EntityArray topLevelElements = UiPrefabFile::FindTopLevelEntities(createdEntities);
+        Shine::EntityArray allCreatedEntities(createdEntities.begin(), createdEntities.end());
+
+        AddCreatedElements(
+            canvasEntityId, parent, insertBefore, entityContext, topLevelElements, allCreatedEntities, true,
+            cumulativeListOfCreatedEntities);
+        return true;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+    void AddCreatedElements(
+        AZ::EntityId canvasEntityId,
+        AZ::Entity* parent,
+        AZ::Entity* insertBefore,
+        UiEditorEntityContext* entityContext,
+        const Shine::EntityArray& listOfNewlyCreatedTopLevelElements,
+        const Shine::EntityArray& listOfAllCreatedEntities,
+        bool isCopyOperation,
+        Shine::EntityArray* cumulativeListOfCreatedEntities)
+    {
         // Add all created entities to the entity context
         for (auto entity : listOfAllCreatedEntities)
         {

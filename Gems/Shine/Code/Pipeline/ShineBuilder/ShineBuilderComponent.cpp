@@ -42,6 +42,19 @@ namespace Shine
 
             AssetBuilderSDK::AssetBuilderBus::Broadcast(&AssetBuilderSDK::AssetBuilderBus::Handler::RegisterBuilderInformation, uiBuilderDescriptor);
 
+            // Register UI Prefab Builder: every .uiprefab builds a .spawnable that UiSpawnerComponent can spawn
+            AssetBuilderSDK::AssetBuilderDesc uiPrefabBuilderDescriptor;
+            uiPrefabBuilderDescriptor.m_name = "UI Prefab Builder";
+            uiPrefabBuilderDescriptor.m_version = 1;
+            uiPrefabBuilderDescriptor.m_analysisFingerprint = builderAnalysisFingerprint;
+            uiPrefabBuilderDescriptor.m_patterns.push_back(AssetBuilderSDK::AssetBuilderPattern("*.uiprefab", AssetBuilderSDK::AssetBuilderPattern::PatternType::Wildcard));
+            uiPrefabBuilderDescriptor.m_busId = UiPrefabBuilderWorker::GetUUID();
+            uiPrefabBuilderDescriptor.m_createJobFunction = AZStd::bind(&UiPrefabBuilderWorker::CreateJobs, &m_uiPrefabBuilder, AZStd::placeholders::_1, AZStd::placeholders::_2);
+            uiPrefabBuilderDescriptor.m_processJobFunction = AZStd::bind(&UiPrefabBuilderWorker::ProcessJob, &m_uiPrefabBuilder, AZStd::placeholders::_1, AZStd::placeholders::_2);
+            m_uiPrefabBuilder.BusConnect(uiPrefabBuilderDescriptor.m_busId);
+
+            AssetBuilderSDK::AssetBuilderBus::Broadcast(&AssetBuilderSDK::AssetBuilderBus::Handler::RegisterBuilderInformation, uiPrefabBuilderDescriptor);
+
             AzToolsFramework::ToolsAssetSystemBus::Broadcast(&AzToolsFramework::ToolsAssetSystemRequests::RegisterSourceAssetType, azrtti_typeid<Shine::CanvasAsset>(), Shine::CanvasAsset::GetFileFilter());
         }
 
@@ -53,6 +66,7 @@ namespace Shine
             AzToolsFramework::ToolsAssetSystemBus::Broadcast(&AzToolsFramework::ToolsAssetSystemRequests::UnregisterSourceAssetType, azrtti_typeid<Shine::CanvasAsset>());
 
             m_uiCanvasBuilder.BusDisconnect();
+            m_uiPrefabBuilder.BusDisconnect();
         }
 
         void ShineBuilderComponent::Reflect(AZ::ReflectContext* context)

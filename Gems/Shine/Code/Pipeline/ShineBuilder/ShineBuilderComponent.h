@@ -10,6 +10,7 @@
 #include <AzCore/RTTI/RTTI.h>
 #include <AzCore/Component/Component.h>
 #include <Pipeline/ShineBuilder/UiCanvasBuilderWorker.h>
+#include <Pipeline/ShineBuilder/UiPrefabBuilderWorker.h>
 
 namespace Shine
 {
@@ -37,6 +38,7 @@ namespace Shine
             ShineBuilderComponent& operator=(const ShineBuilderComponent&) = delete;
 
             UiCanvasBuilderWorker m_uiCanvasBuilder;
+            UiPrefabBuilderWorker m_uiPrefabBuilder;
         };
     } // namespace ShineBuilder
 } // namespace Shine

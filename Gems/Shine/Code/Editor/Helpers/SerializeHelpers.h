@@ -55,6 +55,22 @@ namespace SerializeHelpers
         bool isCopyOperation,
         Shine::EntityArray* cumulativeListOfCreatedEntities);
 
+    //! Add copies of the elements of a UI prefab to the canvas, with new entity and element ids
+    //! \param canvasEntityId   The entity ID of the UI canvas that will contain the UI elements
+    //! \param parent           The parent element of the prefab's top-level elements, if nullptr the root element is the parent
+    //! \param insertBefore     The sibling element to place the top-level elements before, if nullptr then add as last child
+    //! \param entityContext    The UI Editor entity context for this UI canvas
+    //! \param prefabEntities   All entities of the prefab, top-level elements and their descendants (see UiPrefabFile). Not modified.
+    //! \param cumulativeListOfCreatedEntities If this is non-null then the created top-level elements are added to this list
+    //! eturn false if the elements could not be created
+    bool InstantiatePrefabElements(
+        AZ::EntityId canvasEntityId,
+        AZ::Entity* parent,
+        AZ::Entity* insertBefore,
+        UiEditorEntityContext* entityContext,
+        const AZStd::vector<AZ::Entity*>& prefabEntities,
+        Shine::EntityArray* cumulativeListOfCreatedEntities);
+
     //! Save the given elements to an XML string
     //! \param elements               The top-level elements to save - all descendant elements will be saved also
     //! \param isCopyOperation        True if this is a copy or cut operation, false if it is part of undo/redo
