@@ -13,7 +13,7 @@
 #include <Shine/Bus/Tools/UiSystemToolsBus.h>
 #include <AzCore/Script/ScriptAsset.h>
 
-#include "UiPrefabInstance.h"
+#include <Shine/UiPrefabInstance.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //! Wrapper class for canvas file. Supports v3 format (flat ChildEntities) and

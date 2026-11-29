@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  *
  */
-#include "UiPrefabInstance.h"
+#include <Shine/UiPrefabInstance.h>
 
 #include <AzCore/Serialization/EditContext.h>
 

@@ -14,7 +14,7 @@
 #include "ShineSystemComponent.h"
 #include "UiSerialize.h"
 
-#include "UiCanvasFileObject.h"
+#include <Shine/UiCanvasFileObject.h>
 #include "UiCanvasComponent.h"
 #include "ShineDebug.h"
 #include "UiElementComponent.h"

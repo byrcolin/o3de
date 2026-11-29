@@ -5,8 +5,8 @@
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  *
  */
-#include "UiCanvasFileObject.h"
-#include "UiPrefabInstance.h"
+#include <Shine/UiCanvasFileObject.h>
+#include <Shine/UiPrefabInstance.h>
 #include <AzCore/Component/Entity.h>
 #include <AzCore/IO/GenericStreams.h>
 #include <AzCore/Serialization/Utils.h>

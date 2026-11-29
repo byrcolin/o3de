@@ -7,7 +7,7 @@
  */
 
 #include <Pipeline/ShineBuilder/UiCanvasBuilderWorker.h>
-#include <Source/UiCanvasFileObject.h>
+#include <Shine/UiCanvasFileObject.h>
 
 #include <AssetBuilderSDK/SerializationDependencies.h>
 #include <AzCore/Serialization/SerializeContext.h>

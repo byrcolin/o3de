@@ -8,10 +8,10 @@
 #include "UiCanvasManager.h"
 #include <Shine/IDraw2d.h>
 
-#include "UiCanvasFileObject.h"
+#include <Shine/UiCanvasFileObject.h>
 #include "UiCanvasComponent.h"
 #include "UiGameEntityContext.h"
-#include "UiPrefabInstance.h"
+#include <Shine/UiPrefabInstance.h>
 
 #include <CryCommon/StlUtils.h>
 #include <Shine/UiSerializeHelpers.h>

@@ -10,11 +10,11 @@
 #include "UiElementComponent.h"
 #include "UiTransform2dComponent.h"
 #include "UiSerialize.h"
-#include "UiCanvasFileObject.h"
+#include <Shine/UiCanvasFileObject.h>
 #include "UiGameEntityContext.h"
 #include "UiNavigationHelpers.h"
 #include "UiRenderer.h"
-#include "UiPrefabInstance.h"
+#include <Shine/UiPrefabInstance.h>
 #include "Shine.h"
 
 #include <Random.h>

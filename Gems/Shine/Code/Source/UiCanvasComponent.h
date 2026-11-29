@@ -35,7 +35,7 @@
 
 #include "RenderToTextureBus.h"
 
-#include "UiPrefabInstance.h"
+#include <Shine/UiPrefabInstance.h>
 
 namespace AZ
 {
