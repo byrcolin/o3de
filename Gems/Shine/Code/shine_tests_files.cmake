@@ -14,6 +14,7 @@ set(FILES
     Tests/TextInputComponentTest.cpp
     Tests/UiDynamicScrollBoxComponentTest.cpp
     Tests/UiScrollBarComponentTest.cpp
+    Tests/UiSpawnerComponentTest.cpp
     Tests/UiTooltipComponentTest.cpp
     Tests/Mocks/UiDynamicScrollBoxDataBusHandlerMock.h
 )

@@ -41,9 +41,12 @@ public:
     //////////////////////////////////////////////////////////////////////////
 
     //! Spawns entities from a spawnable asset asynchronously.
-    //! \return a spawn ID identifying the spawn request.
-    //!         Callers can immediately subscribe to the UiGameEntityContextSpawnResultsBus for this ID
-    //!         to receive results for this specific request.
+    //! The spawn always completes on a later tick, never inside this call, even when the asset is already
+    //! loaded. Several spawns of the same asset complete in the order they were requested.
+    //! \return a spawn ID identifying the spawn request, or InvalidUiSpawnId if the asset id is not valid
+    //!         (no notification is sent in that case). Callers subscribe to the
+    //!         UiGameEntityContextSpawnResultsBus for this ID after the call returns, to receive the
+    //!         results for this specific request.
     virtual UiSpawnId SpawnSpawnable(
         const AZ::Data::Asset<AzFramework::Spawnable>& /*spawnableAsset*/,
         const AZ::Vector2& /*position*/,
@@ -91,10 +94,14 @@ public:
     typedef UiSpawnId BusIdType;
     //////////////////////////////////////////////////////////////////////////
 
-    //! Signals that entities were successfully spawned and are ready.
+    //! Signals that the entities have been created from the spawnable but not yet added to the context
+    //! or activated. Always followed by OnEntityContextSpawnCompleted.
+    virtual void OnEntityContextSpawnBegin() {}
+
+    //! Signals that entities were successfully spawned, added to the canvas and activated.
     virtual void OnEntityContextSpawnCompleted(const AZStd::vector<AZ::EntityId>& /*spawnedEntities*/) {}
 
-    //! Signals that a spawn request failed.
+    //! Signals that a spawn request failed: the asset did not load, was empty, or did not contain only UI elements.
     virtual void OnEntityContextSpawnFailed() {}
 };
 

@@ -13,6 +13,11 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //! Bus for making requests to the UiSpawnerComponent
+//!
+//! Every Spawn call returns a ticket id right away and finishes on a later tick with the notifications on
+//! UiSpawnerNotificationBus, never inside the call. Ticket ids are unique across all UI spawners in the process
+//! and never 0. A spawn that can't start (no spawnable assigned, or the spawnable is not found) still returns a
+//! ticket id and reports OnSpawnFailed for it on the next tick.
 class UiSpawnerInterface
     : public AZ::ComponentBus
 {
@@ -44,7 +49,7 @@ using UiSpawnerBus = AZ::EBus<UiSpawnerInterface>;
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //! Bus for notifications dispatched by the UiSpawnerComponent
 //! Whenever one of the "Spawn" calls in UiSpawnerInterface is called then a listener connected
-//! on this bus with the spawner entity ID will either get:
+//! on this bus with the spawner entity ID will, on a later tick, either get:
 //! 1. This sequence of notifications:
 //!    OnSpawnBegin
 //!    N x OnEntitySpawned
@@ -59,8 +64,8 @@ class UiSpawnerNotifications
 public:
     virtual ~UiSpawnerNotifications() {}
 
-    //! Notify that spawnable has been spawned, but entities have not yet been activated.
-    //! OnEntitySpawned events are about to be dispatched.
+    //! Notify that the entities have been created from the spawnable, but not yet added to the canvas or
+    //! activated. The other notifications follow once they have been.
     virtual void OnSpawnBegin(const AzFramework::EntitySpawnTicket::Id& /*ticketId*/) {}
 
     //! Notify that an entity has spawned, will be called once for each entity spawned.

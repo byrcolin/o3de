@@ -14,6 +14,9 @@
 #include <AzCore/Component/Entity.h>
 #include <AzCore/RTTI/BehaviorContext.h>
 #include <AzCore/Asset/AssetManagerBus.h>
+#include <AzCore/Component/TickBus.h>
+#include <AzCore/IO/Path/Path.h>
+#include <AzCore/std/parallel/atomic.h>
 
 #include <Shine/Bus/UiGameEntityContextBus.h>
 #include <Shine/Bus/UiElementBus.h>
@@ -66,7 +69,7 @@ void UiSpawnerComponent::Reflect(AZ::ReflectContext* context)
     if (serializeContext)
     {
         serializeContext->Class<UiSpawnerComponent, AZ::Component>()
-            ->Version(2)
+            ->Version(2, &VersionConverter)
             ->Field("SpawnableAsset", &UiSpawnerComponent::m_spawnableAsset)
             ->Field("SpawnOnActivate", &UiSpawnerComponent::m_spawnOnActivate);
 
@@ -117,11 +120,7 @@ void UiSpawnerComponent::GetDependentServices(AZ::ComponentDescriptor::Dependenc
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-UiSpawnerComponent::UiSpawnerComponent()
-{
-    // Spawnable asset should load purely on-demand.
-    m_spawnableAsset.SetAutoLoadBehavior(AZ::Data::AssetLoadBehavior::NoLoad);
-}
+UiSpawnerComponent::UiSpawnerComponent() = default;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 void UiSpawnerComponent::Activate()
@@ -178,6 +177,18 @@ AzFramework::EntitySpawnTicket::Id UiSpawnerComponent::SpawnSpawnableViewport(co
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+void UiSpawnerComponent::OnEntityContextSpawnBegin()
+{
+    const UiSpawnId spawnId = (*UiGameEntityContextSpawnResultsBus::GetCurrentBusId());
+
+    auto it = m_activeSpawns.find(spawnId);
+    if (it != m_activeSpawns.end())
+    {
+        UiSpawnerNotificationBus::Event(GetEntityId(), &UiSpawnerNotificationBus::Events::OnSpawnBegin, it->second);
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 void UiSpawnerComponent::OnEntityContextSpawnCompleted(const AZStd::vector<AZ::EntityId>& spawnedEntities)
 {
     const UiSpawnId spawnId = (*UiGameEntityContextSpawnResultsBus::GetCurrentBusId());
@@ -191,12 +202,9 @@ void UiSpawnerComponent::OnEntityContextSpawnCompleted(const AZStd::vector<AZ::E
 
     AzFramework::EntitySpawnTicket::Id ticketId = it->second;
 
-    // Stop listening for this spawn (since it's done)
+    // Stop listening for this spawn (since it's done). We can have multiple spawns in flight.
     UiGameEntityContextSpawnResultsBus::MultiHandler::BusDisconnect(spawnId);
     m_activeSpawns.erase(it);
-
-    // Notify: OnSpawnBegin
-    UiSpawnerNotificationBus::Event(GetEntityId(), &UiSpawnerNotificationBus::Events::OnSpawnBegin, ticketId);
 
     // Notify per-entity
     for (const AZ::EntityId& entityId : spawnedEntities)
@@ -231,36 +239,141 @@ void UiSpawnerComponent::OnEntityContextSpawnFailed()
     UiGameEntityContextSpawnResultsBus::MultiHandler::BusDisconnect(spawnId);
     m_activeSpawns.erase(it);
 
-    AZ_Warning("UiSpawnerComponent", false, "Spawnable failed to instantiate. Check that it contains UI elements.");
     UiSpawnerNotificationBus::Event(GetEntityId(), &UiSpawnerNotificationBus::Events::OnSpawnFailed, ticketId);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 AzFramework::EntitySpawnTicket::Id UiSpawnerComponent::SpawnSpawnableInternal(const AZ::Data::Asset<AzFramework::Spawnable>& spawnable, const AZ::Vector2& position, bool isViewportPosition)
 {
+    // Ticket ids are unique across all spawners in the process, so one handler can track tickets from several
+    // spawners. They are never 0.
+    static AZStd::atomic<AzFramework::EntitySpawnTicket::Id> s_nextTicketId{ 1 };
+    AzFramework::EntitySpawnTicket::Id ticketId = s_nextTicketId++;
+    if (ticketId == 0)
+    {
+        ticketId = s_nextTicketId++;
+    }
+
+    AZ::Data::Asset<AzFramework::Spawnable> spawnableToUse = ResolveSpawnable(spawnable);
+
     AzFramework::EntityContextId contextId = AzFramework::EntityContextId::CreateNull();
     AzFramework::EntityIdContextQueryBus::EventResult(
         contextId, GetEntityId(), &AzFramework::EntityIdContextQueryBus::Events::GetOwningContextId);
 
     UiSpawnId spawnId = InvalidUiSpawnId;
-    UiGameEntityContextBus::EventResult(
-        spawnId,
-        contextId,
-        &UiGameEntityContextBus::Events::SpawnSpawnable,
-        spawnable,
-        position,
-        isViewportPosition,
-        GetEntity());
+    if (spawnableToUse.GetId().IsValid())
+    {
+        UiGameEntityContextBus::EventResult(
+            spawnId,
+            contextId,
+            &UiGameEntityContextBus::Events::SpawnSpawnable,
+            spawnableToUse,
+            position,
+            isViewportPosition,
+            GetEntity());
+    }
 
     if (spawnId != InvalidUiSpawnId)
     {
-        AzFramework::EntitySpawnTicket::Id ticketId = m_nextTicketId++;
         m_activeSpawns[spawnId] = ticketId;
         UiGameEntityContextSpawnResultsBus::MultiHandler::BusConnect(spawnId);
         return ticketId;
     }
 
-    return 0;
+    // Nothing to spawn (no spawnable assigned, or the spawner is not in a game canvas). Report the failure on the
+    // next tick, like any other spawn result, so that the caller has the ticket id before the notification arrives.
+    AZ_Warning("UiSpawnerComponent", false, "UiSpawner on entity '%s' has nothing to spawn%s%s.",
+        GetEntity() ? GetEntity()->GetName().c_str() : "",
+        spawnable.GetHint().empty() ? "" : ": could not find spawnable ",
+        spawnable.GetHint().c_str());
+
+    AZ::EntityId entityId = GetEntityId();
+    AZ::TickBus::QueueFunction(
+        [entityId, ticketId]()
+        {
+            UiSpawnerNotificationBus::Event(entityId, &UiSpawnerNotificationBus::Events::OnSpawnFailed, ticketId);
+        });
+
+    return ticketId;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+AZ::Data::Asset<AzFramework::Spawnable> UiSpawnerComponent::ResolveSpawnable(const AZ::Data::Asset<AzFramework::Spawnable>& spawnable)
+{
+    if (spawnable.GetId().IsValid() || spawnable.GetHint().empty())
+    {
+        return spawnable;
+    }
+
+    // A reference with a path but no id, e.g. one converted from a LyShine dynamic slice reference (see
+    // VersionConverter). Look the spawnable up by its product path.
+    AZ::Data::AssetId assetId;
+    AZ::Data::AssetCatalogRequestBus::BroadcastResult(
+        assetId, &AZ::Data::AssetCatalogRequestBus::Events::GetAssetIdByPath, spawnable.GetHint().c_str(),
+        azrtti_typeid<AzFramework::Spawnable>(), false);
+
+    if (!assetId.IsValid())
+    {
+        return spawnable;
+    }
+
+    AZ::Data::Asset<AzFramework::Spawnable> resolved(assetId, azrtti_typeid<AzFramework::Spawnable>(), spawnable.GetHint());
+    resolved.SetAutoLoadBehavior(AZ::Data::AssetLoadBehavior::NoLoad);
+    return resolved;
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+bool UiSpawnerComponent::VersionConverter(AZ::SerializeContext& context, AZ::SerializeContext::DataElementNode& classElement)
+{
+    // Version 1 (LyShine) referenced a dynamic slice in the "Slice" field. Version 2 references a spawnable.
+    // LYShineToShine converts a UI slice to a .uiprefab at the same path, and a .uiprefab builds a spawnable named
+    // after it. So keep the path, pointed at that spawnable, and let ResolveSpawnable look it up at runtime. The
+    // asset id can't be known here; reassigning the spawnable in the UI Editor stores it.
+    if (classElement.GetVersion() < 2)
+    {
+        AZStd::string sliceHint;
+        if (AZ::SerializeContext::DataElementNode* sliceNode = classElement.FindSubElement(AZ_CRC_CE("Slice")))
+        {
+            const AZ::SerializeContext::DataElement& data = sliceNode->GetRawDataElement();
+            if (data.m_dataType == AZ::SerializeContext::DataElement::DT_TEXT)
+            {
+                // Text form written by AssetSerializer: id={...}:0,type={...},hint={path},loadBehavior=N
+                AZStd::string_view text(data.m_buffer.data(), data.m_dataSize);
+                size_t hintStart = text.find("hint={");
+                if (hintStart != AZStd::string_view::npos)
+                {
+                    hintStart += 6;
+                    size_t hintEnd = text.find('}', hintStart);
+                    if (hintEnd != AZStd::string_view::npos)
+                    {
+                        sliceHint = text.substr(hintStart, hintEnd - hintStart);
+                    }
+                }
+            }
+            classElement.RemoveElementByName(AZ_CRC_CE("Slice"));
+        }
+
+        AZ::Data::Asset<AzFramework::Spawnable> spawnableAsset;
+        spawnableAsset.SetAutoLoadBehavior(AZ::Data::AssetLoadBehavior::NoLoad);
+        if (!sliceHint.empty())
+        {
+            AZ::IO::Path spawnablePath(sliceHint);
+            spawnablePath.ReplaceExtension("spawnable");
+            spawnableAsset.SetHint(spawnablePath.String());
+
+            AZ_Warning("UiSpawnerComponent", false,
+                "Converted a UiSpawner reference to dynamic slice '%s' into a reference to spawnable '%s'. It is looked up "
+                "by path at runtime; reassign the spawnable in the UI Editor to store its asset id.",
+                sliceHint.c_str(), spawnablePath.c_str());
+        }
+
+        if (classElement.AddElementWithData(context, "SpawnableAsset", spawnableAsset) == -1)
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

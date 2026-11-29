@@ -13,6 +13,7 @@
 #include <AzFramework/Spawnable/Spawnable.h>
 #include <AzCore/Asset/AssetManager.h>
 #include <AzCore/Asset/AssetManagerBus.h>
+#include <AzCore/Component/TickBus.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //! The UiGameEntityContext is used for a canvas that is loaded in game as opposed to being
@@ -21,6 +22,7 @@ class UiGameEntityContext
     : public UiEntityContext
     , public UiGameEntityContextBus::Handler
     , public AZ::Data::AssetBus::MultiHandler
+    , public AZ::TickBus::Handler
 {
 public: // member functions
 
@@ -60,6 +62,10 @@ public: // member functions
     void OnAssetError(AZ::Data::Asset<AZ::Data::AssetData> asset) override;
     // ~AZ::Data::AssetBus
 
+    // AZ::TickBus::Handler
+    void OnTick(float deltaTime, AZ::ScriptTimePoint time) override;
+    // ~AZ::TickBus
+
     void SetCanvasEntity(AZ::EntityId canvasEntityId) { m_canvasEntityId = canvasEntityId; }
 
 protected: // member functions
@@ -70,13 +76,29 @@ protected: // member functions
     // Used to validate that entities being loaded are valid for this context
     bool ValidateEntitiesAreValidForContext(const AzFramework::EntityList& entities) override;
 
+    // Mark every pending spawn of the given asset as finished loading (successfully or not)
+    void OnSpawnableLoadFinished(const AZ::Data::AssetId& assetId, bool succeeded);
+
+    // Complete every pending spawn whose asset has finished loading, in the order they were requested
+    void ProcessFinishedSpawns();
+
     // Clone entities from a spawnable and integrate them into the UI context
     void ProcessSpawnableEntities(UiSpawnId spawnId, const AzFramework::Spawnable& spawnable);
+
+    // Send the failure notifications for a spawn and forget it
+    void FailSpawn(UiSpawnId spawnId);
 
 protected: // data
 
     struct PendingSpawn
     {
+        enum class State
+        {
+            Loading,    //!< Waiting for the spawnable asset to load
+            Ready,      //!< The asset is loaded; the spawn completes on the next tick
+            Failed      //!< The asset failed to load; the failure is reported on the next tick
+        };
+
         PendingSpawn(const AZ::Data::Asset<AzFramework::Spawnable>& asset,
             const AZ::Vector2& position, bool isViewportPosition, AZ::Entity* parent)
             : m_asset(asset)
@@ -84,10 +106,12 @@ protected: // data
             , m_isViewportPosition(isViewportPosition)
             , m_parent(parent) {}
 
+        //! A loading reference to the asset. It keeps the asset alive until the spawn is done.
         AZ::Data::Asset<AzFramework::Spawnable> m_asset;
         AZ::Vector2                             m_position;
         bool                                    m_isViewportPosition;
         AZ::Entity*                             m_parent;
+        State                                   m_state = State::Loading;
     };
 
     AZStd::unordered_map<UiSpawnId, PendingSpawn> m_pendingSpawns;

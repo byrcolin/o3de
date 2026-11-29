@@ -48,6 +48,7 @@ public:
 
     //////////////////////////////////////////////////////////////////////////
     // UiGameEntityContextSpawnResultsBus::MultiHandler
+    void OnEntityContextSpawnBegin() override;
     void OnEntityContextSpawnCompleted(const AZStd::vector<AZ::EntityId>& spawnedEntities) override;
     void OnEntityContextSpawnFailed() override;
     //////////////////////////////////////////////////////////////////////////
@@ -64,14 +65,16 @@ private:
     //////////////////////////////////////////////////////////////////////////
     // Private helpers
     AzFramework::EntitySpawnTicket::Id SpawnSpawnableInternal(const AZ::Data::Asset<AzFramework::Spawnable>& spawnable, const AZ::Vector2& position, bool isViewportPosition);
+    static AZ::Data::Asset<AzFramework::Spawnable> ResolveSpawnable(const AZ::Data::Asset<AzFramework::Spawnable>& spawnable);
+    static bool VersionConverter(AZ::SerializeContext& context, AZ::SerializeContext::DataElementNode& classElement);
     AZStd::vector<AZ::EntityId> GetTopLevelEntities(const AZStd::vector<AZ::EntityId>& entityIds);
     //////////////////////////////////////////////////////////////////////////
 
     // Serialized members
-    AZ::Data::Asset<AzFramework::Spawnable> m_spawnableAsset{ AZ::Data::AssetLoadBehavior::PreLoad };
+    // The spawnable loads on demand, when something is spawned (UiGameEntityContext takes a loading reference)
+    AZ::Data::Asset<AzFramework::Spawnable> m_spawnableAsset{ AZ::Data::AssetLoadBehavior::NoLoad };
     bool m_spawnOnActivate = false;
 
-    // Map UiSpawnId to a pseudo EntitySpawnTicket::Id for bus compatibility
+    // Maps each spawn in flight to the ticket id that was returned to the caller
     AZStd::unordered_map<UiSpawnId, AzFramework::EntitySpawnTicket::Id> m_activeSpawns;
-    AzFramework::EntitySpawnTicket::Id m_nextTicketId = 1;
 };

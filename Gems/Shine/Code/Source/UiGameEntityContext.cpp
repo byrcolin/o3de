@@ -146,6 +146,11 @@ void UiGameEntityContext::DestroyUiContext()
 {
     UiEntityContextRequestBus::Handler::BusDisconnect();
     UiGameEntityContextBus::Handler::BusDisconnect();
+    AZ::Data::AssetBus::MultiHandler::BusDisconnect();
+    AZ::TickBus::Handler::BusDisconnect();
+
+    // Spawns still in flight are dropped along with the canvas they were going into
+    m_pendingSpawns.clear();
 
     DestroyContext();
 }
@@ -226,20 +231,35 @@ UiSpawnId UiGameEntityContext::SpawnSpawnable(
         return InvalidUiSpawnId;
     }
 
-    UiSpawnId spawnId = m_nextSpawnId++;
-    m_pendingSpawns.emplace(spawnId, PendingSpawn(spawnableAsset, position, isViewportPosition, parent));
-
-    // If the asset is already ready, process immediately
-    if (spawnableAsset.IsReady())
+    // The caller's handle may hold no data (UiSpawnerComponent's is NoLoad), so take a loading reference in that
+    // case. The pending spawn holds the reference, which keeps the asset alive until the spawn is done.
+    AZ::Data::Asset<AzFramework::Spawnable> loadingAsset = spawnableAsset;
+    if (!loadingAsset.Get())
     {
-        ProcessSpawnableEntities(spawnId, *spawnableAsset.Get());
+        loadingAsset = AZ::Data::AssetManager::Instance().GetAsset<AzFramework::Spawnable>(
+            spawnableAsset.GetId(), AZ::Data::AssetLoadBehavior::Default);
+    }
+
+    UiSpawnId spawnId = m_nextSpawnId++;
+    PendingSpawn& pending = m_pendingSpawns.emplace(spawnId, PendingSpawn(loadingAsset, position, isViewportPosition, parent)).first->second;
+
+    // A spawn never completes inside this call: the caller connects to UiGameEntityContextSpawnResultsBus with
+    // the returned id after we return. Results are sent from OnTick, even when the asset is already loaded.
+    if (loadingAsset.IsReady())
+    {
+        pending.m_state = PendingSpawn::State::Ready;
+        AZ::TickBus::Handler::BusConnect();
+    }
+    else if (loadingAsset.IsError())
+    {
+        pending.m_state = PendingSpawn::State::Failed;
+        AZ::TickBus::Handler::BusConnect();
     }
     else
     {
-        // Queue the asset for loading and wait for OnAssetReady
-        AZ::Data::AssetBus::MultiHandler::BusConnect(spawnableAsset.GetId());
-        AZ::Data::AssetManager::Instance().GetAsset(spawnableAsset.GetId(),
-            azrtti_typeid<AzFramework::Spawnable>(), AZ::Data::AssetLoadBehavior::Default);
+        // Connecting can call OnAssetReady/OnAssetError right away if the asset finished loading in the meantime.
+        // Those only mark the spawn, so nothing is processed before we return.
+        AZ::Data::AssetBus::MultiHandler::BusConnect(loadingAsset.GetId());
     }
 
     return spawnId;
@@ -248,48 +268,97 @@ UiSpawnId UiGameEntityContext::SpawnSpawnable(
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 void UiGameEntityContext::OnAssetReady(AZ::Data::Asset<AZ::Data::AssetData> asset)
 {
-    AZ::Data::AssetBus::MultiHandler::BusDisconnect(asset.GetId());
-
-    // Find the pending spawn for this asset
-    for (auto it = m_pendingSpawns.begin(); it != m_pendingSpawns.end(); ++it)
-    {
-        if (it->second.m_asset.GetId() == asset.GetId())
-        {
-            UiSpawnId spawnId = it->first;
-            auto* spawnable = asset.GetAs<AzFramework::Spawnable>();
-            if (spawnable)
-            {
-                ProcessSpawnableEntities(spawnId, *spawnable);
-            }
-            else
-            {
-                AZ_Warning("UiGameEntityContext", false, "Asset loaded but is not a Spawnable.");
-                UiGameEntityContextSpawnResultsBus::Event(spawnId, &UiGameEntityContextSpawnResultsBus::Events::OnEntityContextSpawnFailed);
-                UiGameEntityContextNotificationBus::Broadcast(&UiGameEntityContextNotificationBus::Events::OnSpawnFailed, spawnId);
-                m_pendingSpawns.erase(it);
-            }
-            return;
-        }
-    }
+    OnSpawnableLoadFinished(asset.GetId(), true);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 void UiGameEntityContext::OnAssetError(AZ::Data::Asset<AZ::Data::AssetData> asset)
 {
-    AZ::Data::AssetBus::MultiHandler::BusDisconnect(asset.GetId());
+    OnSpawnableLoadFinished(asset.GetId(), false);
+}
 
-    for (auto it = m_pendingSpawns.begin(); it != m_pendingSpawns.end(); ++it)
+////////////////////////////////////////////////////////////////////////////////////////////////////
+void UiGameEntityContext::OnSpawnableLoadFinished(const AZ::Data::AssetId& assetId, bool succeeded)
+{
+    AZ::Data::AssetBus::MultiHandler::BusDisconnect(assetId);
+
+    // Every spawn of this asset that is waiting on it finishes, not just the first one
+    for (auto& [spawnId, pending] : m_pendingSpawns)
     {
-        if (it->second.m_asset.GetId() == asset.GetId())
+        if (pending.m_state == PendingSpawn::State::Loading && pending.m_asset.GetId() == assetId)
         {
-            UiSpawnId spawnId = it->first;
-            AZ_Warning("UiGameEntityContext", false, "Spawnable asset failed to load.");
-            UiGameEntityContextSpawnResultsBus::Event(spawnId, &UiGameEntityContextSpawnResultsBus::Events::OnEntityContextSpawnFailed);
-            UiGameEntityContextNotificationBus::Broadcast(&UiGameEntityContextNotificationBus::Events::OnSpawnFailed, spawnId);
-            m_pendingSpawns.erase(it);
-            return;
+            pending.m_state = succeeded ? PendingSpawn::State::Ready : PendingSpawn::State::Failed;
         }
     }
+
+    AZ::TickBus::Handler::BusConnect();
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+void UiGameEntityContext::OnTick([[maybe_unused]] float deltaTime, [[maybe_unused]] AZ::ScriptTimePoint time)
+{
+    ProcessFinishedSpawns();
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+void UiGameEntityContext::ProcessFinishedSpawns()
+{
+    // Collect the ids first: notifications can start new spawns or destroy entities, which changes m_pendingSpawns
+    AZStd::vector<UiSpawnId> finishedSpawns;
+    for (const auto& [spawnId, pending] : m_pendingSpawns)
+    {
+        if (pending.m_state != PendingSpawn::State::Loading)
+        {
+            finishedSpawns.push_back(spawnId);
+        }
+    }
+
+    // Complete spawns in the order they were requested
+    AZStd::sort(finishedSpawns.begin(), finishedSpawns.end());
+
+    for (UiSpawnId spawnId : finishedSpawns)
+    {
+        auto it = m_pendingSpawns.find(spawnId);
+        if (it == m_pendingSpawns.end())
+        {
+            continue;
+        }
+
+        const AzFramework::Spawnable* spawnable = it->second.m_asset.Get();
+        if (it->second.m_state == PendingSpawn::State::Ready && spawnable)
+        {
+            ProcessSpawnableEntities(spawnId, *spawnable);
+        }
+        else
+        {
+            AZ_Warning("UiGameEntityContext", false, "Spawnable asset '%s' failed to load.",
+                it->second.m_asset.GetHint().c_str());
+            FailSpawn(spawnId);
+        }
+    }
+
+    // Stay connected only while something is still waiting to be completed
+    bool anyFinished = false;
+    for (const auto& [spawnId, pending] : m_pendingSpawns)
+    {
+        if (pending.m_state != PendingSpawn::State::Loading)
+        {
+            anyFinished = true;
+            break;
+        }
+    }
+    if (!anyFinished)
+    {
+        AZ::TickBus::Handler::BusDisconnect();
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+void UiGameEntityContext::FailSpawn(UiSpawnId spawnId)
+{
+    m_pendingSpawns.erase(spawnId);
+    UiGameEntityContextSpawnResultsBus::Event(spawnId, &UiGameEntityContextSpawnResultsBus::Events::OnEntityContextSpawnFailed);
+    UiGameEntityContextNotificationBus::Broadcast(&UiGameEntityContextNotificationBus::Events::OnSpawnFailed, spawnId);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -301,12 +370,16 @@ void UiGameEntityContext::ProcessSpawnableEntities(UiSpawnId spawnId, const AzFr
         return;
     }
 
-    PendingSpawn& pending = instantiatingIter->second;
+    // Take the spawn out of the map before sending any notification: handlers can start new spawns, which would
+    // invalidate a reference into the map. The local copy also keeps the asset alive until we are done with it.
+    const PendingSpawn pending = AZStd::move(instantiatingIter->second);
+    m_pendingSpawns.erase(instantiatingIter);
 
     const auto& templateEntities = spawnable.GetEntities();
     if (templateEntities.empty())
     {
-        m_pendingSpawns.erase(instantiatingIter);
+        AZ_Warning("UiGameEntityContext", false, "Spawnable '%s' contains no entities.", pending.m_asset.GetHint().c_str());
+        FailSpawn(spawnId);
         return;
     }
 
@@ -325,26 +398,27 @@ void UiGameEntityContext::ProcessSpawnableEntities(UiSpawnId spawnId, const AzFr
 
     if (clonedEntities.empty())
     {
-        AZ_Warning("UiGameEntityContext", false, "Failed to clone entities from spawnable.");
-        UiGameEntityContextSpawnResultsBus::Event(spawnId, &UiGameEntityContextSpawnResultsBus::Events::OnEntityContextSpawnFailed);
-        UiGameEntityContextNotificationBus::Broadcast(&UiGameEntityContextNotificationBus::Events::OnSpawnFailed, spawnId);
-        m_pendingSpawns.erase(instantiatingIter);
+        AZ_Warning("UiGameEntityContext", false, "Failed to clone entities from spawnable '%s'.", pending.m_asset.GetHint().c_str());
+        FailSpawn(spawnId);
         return;
     }
 
     // Validate that all entities are valid UI entities
     if (!ValidateEntitiesAreValidForContext(clonedEntities))
     {
-        AZ_Warning("UiGameEntityContext", false, "Spawnable contains entities that are not valid UI elements.");
+        AZ_Warning("UiGameEntityContext", false, "Spawnable '%s' contains entities that are not valid UI elements.",
+            pending.m_asset.GetHint().c_str());
         for (AZ::Entity* entity : clonedEntities)
         {
             delete entity;
         }
-        UiGameEntityContextSpawnResultsBus::Event(spawnId, &UiGameEntityContextSpawnResultsBus::Events::OnEntityContextSpawnFailed);
-        UiGameEntityContextNotificationBus::Broadcast(&UiGameEntityContextNotificationBus::Events::OnSpawnFailed, spawnId);
-        m_pendingSpawns.erase(instantiatingIter);
+        FailSpawn(spawnId);
         return;
     }
+
+    // The entities exist but are not in the context or active yet (the same point at which LyShine sent
+    // OnSlicePreInstantiate)
+    UiGameEntityContextSpawnResultsBus::Event(spawnId, &UiGameEntityContextSpawnResultsBus::Events::OnEntityContextSpawnBegin);
 
     // Add entities to the entity context
     AddUiEntities(clonedEntities);
@@ -429,9 +503,6 @@ void UiGameEntityContext::ProcessSpawnableEntities(UiSpawnId spawnId, const AzFr
     {
         spawnedEntityIds.push_back(entity->GetId());
     }
-
-    // Must erase before firing events to avoid iterator invalidation
-    m_pendingSpawns.erase(instantiatingIter);
 
     // Notify via per-spawn results bus (used by UiSpawnerComponent)
     UiGameEntityContextSpawnResultsBus::Event(
