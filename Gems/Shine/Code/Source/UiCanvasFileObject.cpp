@@ -8,7 +8,43 @@
 #include "UiCanvasFileObject.h"
 #include "UiPrefabInstance.h"
 #include <AzCore/Component/Entity.h>
+#include <AzCore/IO/GenericStreams.h>
 #include <AzCore/Serialization/Utils.h>
+#include <AzCore/std/string/conversions.h>
+
+namespace
+{
+    //! The UiCanvasFileObject version that Shine writes. Earlier versions were written by LyShine and store the
+    //! canvas elements in a root slice (versions 1-3, or no UiCanvasFileObject at all in canvases from before it).
+    constexpr unsigned int CurrentCanvasFileVersion = 4;
+
+    //! The version of the UiCanvasFileObject at the top of an XML canvas, or 0 if the top-level object is something
+    //! else (canvases from before UiCanvasFileObject start with an AZ::Entity or an <Entity> tag).
+    unsigned int FindCanvasFileVersion(AZStd::string_view text)
+    {
+        // The first <Class ...> tag is the top-level object
+        size_t tagStart = text.find("<Class ");
+        if (tagStart == AZStd::string_view::npos)
+        {
+            return 0;
+        }
+        AZStd::string_view tag = text.substr(tagStart, text.find('>', tagStart) - tagStart);
+
+        // Its type is the UiCanvasFileObject type id (older canvases name the class "CanvasFileObject")
+        if (tag.find("{1F02632F-F113-49B1-85AD-8CD0FA78B8AA}") == AZStd::string_view::npos)
+        {
+            return 0;
+        }
+
+        size_t versionStart = tag.find("version=\"");
+        if (versionStart == AZStd::string_view::npos)
+        {
+            return 0;
+        }
+        versionStart += 9;
+        return static_cast<unsigned int>(AZStd::stoi(AZStd::string(tag.substr(versionStart, tag.find('"', versionStart) - versionStart))));
+    }
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 UiCanvasFileObject::~UiCanvasFileObject()
@@ -23,12 +59,41 @@ UiCanvasFileObject::~UiCanvasFileObject()
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////
-// Load a serialized stream that may be in an older format that may require massaging the steam
+// Load a serialized stream. Canvases saved by LyShine are refused with an error that says how to upgrade them.
 UiCanvasFileObject* UiCanvasFileObject::LoadCanvasFromStream(AZ::IO::GenericStream& stream, const AZ::ObjectStream::FilterDescriptor& filterDesc)
 {
-    UiCanvasFileObject* fileObject =
-        AZ::Utils::LoadObjectFromStream<UiCanvasFileObject>(stream, nullptr, filterDesc);
-    return fileObject;
+    const size_t fileSize = stream.GetLength() - stream.GetCurPos();
+    if (fileSize == 0)
+    {
+        AZ_Error("UI", false, "UI canvas file %s is zero bytes on disk, and cannot be loaded.", stream.GetFilename());
+        return nullptr;
+    }
+
+    AZStd::vector<char> buffer(fileSize);
+    if (stream.Read(fileSize, buffer.data()) != fileSize)
+    {
+        AZ_Error("UI", false, "UI canvas file %s could not be read.", stream.GetFilename());
+        return nullptr;
+    }
+
+    // Only XML canvases can come from LyShine; binary streams (e.g. a canvas in the cache) are always current
+    const AZStd::string_view text(buffer.data(), buffer.size());
+    if (text.starts_with("<ObjectStream"))
+    {
+        const unsigned int version = FindCanvasFileVersion(text);
+        if (version < CurrentCanvasFileVersion)
+        {
+            AZ_Error("UI", false,
+                "UI canvas file %s was saved by LyShine (canvas format %u) and must be upgraded before Shine can load it. "
+                "Enable the LYShineToShine gem and run the upgrade_canvases console command on its folder; see "
+                "Gems/LYShineToShine/README.md.",
+                stream.GetFilename(), version);
+            return nullptr;
+        }
+    }
+
+    AZ::IO::MemoryStream memoryStream(buffer.data(), buffer.size());
+    return AZ::Utils::LoadObjectFromStream<UiCanvasFileObject>(memoryStream, nullptr, filterDesc);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -72,7 +137,7 @@ void UiCanvasFileObject::Reflect(AZ::ReflectContext* context)
     if (serializeContext)
     {
         serializeContext->Class<UiCanvasFileObject>()
-            ->Version(4)
+            ->Version(CurrentCanvasFileVersion)
             ->Field("CanvasEntity", &UiCanvasFileObject::m_canvasEntity)
             ->Field("ChildEntities", &UiCanvasFileObject::m_childEntities)
             ->Field("PrefabInstances", &UiCanvasFileObject::m_prefabInstances);
