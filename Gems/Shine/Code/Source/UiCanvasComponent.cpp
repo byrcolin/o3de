@@ -14,6 +14,7 @@
 #include "UiGameEntityContext.h"
 #include "UiNavigationHelpers.h"
 #include "UiRenderer.h"
+#include "UiPrefabInstance.h"
 #include "Shine.h"
 
 #include <Random.h>
@@ -34,7 +35,12 @@
 #include <AzCore/Serialization/SerializeContext.h>
 #include <AzCore/Serialization/EditContext.h>
 #include <AzCore/Serialization/Utils.h>
+#include <AzCore/Serialization/Json/JsonSerialization.h>
 #include <AzCore/Asset/AssetSerializer.h>
+
+AZ_PUSH_DISABLE_WARNING(4251 4800, "-Wunknown-warning-option")
+#include <rapidjson/document.h>
+AZ_POP_DISABLE_WARNING
 #include <AzCore/RTTI/BehaviorContext.h>
 #include <AzCore/IO/SystemFile.h>
 #include <AzCore/std/time.h>
@@ -713,8 +719,7 @@ void UiCanvasComponent::AddElement(AZ::Entity* element, AZ::Entity* parent, AZ::
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 void UiCanvasComponent::ReinitializeElements()
 {
-    // This gets called when a canvas or a slice in the canvas is reloaded. So, for example,
-    // a Push to Slice in the editor causes a reload of that slice. It is only used in the editor.
+    // This gets called when a canvas is reloaded. It is only used in the editor.
 
     AZ::Entity* rootElement = GetRootElement();
 
@@ -882,7 +887,7 @@ AZ::Entity* UiCanvasComponent::CloneCanvas(const AZ::Vector2& canvasSize)
         newCanvasEntity = canvasComponent->GetEntity();
         canvasComponent->m_isLoadedInGame = true;
 
-        // The game entity context needs to know its corresponding canvas entity for instantiating dynamic slices
+        // The game entity context needs to know its corresponding canvas entity
         entityContext->SetCanvasEntity(newCanvasEntity->GetId());
     }
     else
@@ -1820,7 +1825,7 @@ void UiCanvasComponent::SetGuidesAreLocked(bool areLocked)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 bool UiCanvasComponent::CheckForOrphanedElements()
 {
-    AZ::SliceComponent::EntityList orphanedEntities;
+    AZStd::vector<AZ::Entity*> orphanedEntities;
     GetOrphanedElements(orphanedEntities);
     return !orphanedEntities.empty();
 }
@@ -1828,7 +1833,7 @@ bool UiCanvasComponent::CheckForOrphanedElements()
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 void UiCanvasComponent::RecoverOrphanedElements()
 {
-    AZ::SliceComponent::EntityList orphanedEntities;
+    AZStd::vector<AZ::Entity*> orphanedEntities;
     GetOrphanedElements(orphanedEntities);
 
     // we will put the orphaned elements under a top-level element called this:
@@ -1878,10 +1883,10 @@ void UiCanvasComponent::RecoverOrphanedElements()
 void UiCanvasComponent::RemoveOrphanedElements()
 {
     // get the orphaned entities
-    AZ::SliceComponent::EntityList orphanedEntities;
+    AZStd::vector<AZ::Entity*> orphanedEntities;
     GetOrphanedElements(orphanedEntities);
 
-    // remove the entities from the entity context, this will remove any slice instances and references that become empty
+    // remove the entities from the entity context
     for (AZ::Entity* orphan : orphanedEntities)
     {
         m_entityContext->DestroyEntity(orphan);
@@ -3553,17 +3558,29 @@ UiCanvasComponent* UiCanvasComponent::CloneAndInitializeCanvas(UiEntityContext* 
 {
     UiCanvasComponent* canvasComponent = nullptr;
 
-    // Clone the root slice entity
-    // Do this in a way that handles this canvas being a Editor canvas.
-    // If it is an editor canvas then slices will be flattened and Editor components will be
+    // Clone the child entities.
+    // Do this in a way that handles this canvas being an Editor canvas.
+    // If it is an editor canvas then Editor components will be
     // replaced with runtime components.
-    AZ::Entity* clonedRootSliceEntity = nullptr;
-    AZStd::string rootSliceBuffer;
-    AZ::IO::ByteContainerStream<AZStd::string > rootSliceStream(&rootSliceBuffer);
-    if (m_entityContext->SaveToStreamForGame(rootSliceStream, AZ::ObjectStream::ST_XML))
+    AZStd::vector<AZ::Entity*> clonedChildEntities;
+    bool childEntitiesLoaded = false;
+    AZStd::string childEntitiesBuffer;
+    AZ::IO::ByteContainerStream<AZStd::string > childEntitiesStream(&childEntitiesBuffer);
+    if (m_entityContext->SaveToStreamForGame(childEntitiesStream, AZ::ObjectStream::ST_XML))
     {
-        rootSliceStream.Seek(0, AZ::IO::GenericStream::ST_SEEK_BEGIN);
-        clonedRootSliceEntity = AZ::Utils::LoadObjectFromStream<AZ::Entity>(rootSliceStream);
+        childEntitiesStream.Seek(0, AZ::IO::GenericStream::ST_SEEK_BEGIN);
+        // Use in-place load with a pre-constructed vector: loading a root-level
+        // container of pointers via LoadObjectFromStream crashes in
+        // GetElementStorageAddress because the root container has no parent address.
+        childEntitiesLoaded = AZ::Utils::LoadObjectFromStreamInPlace(childEntitiesStream, clonedChildEntities);
+        if (!childEntitiesLoaded)
+        {
+            AZ_Error("UiCanvas", false, "Failed to deserialize cloned child entities");
+        }
+    }
+    else
+    {
+        AZ_Error("UiCanvas", false, "SaveToStreamForGame failed");
     }
 
     // Clone the canvas entity
@@ -3577,11 +3594,11 @@ UiCanvasComponent* UiCanvasComponent::CloneAndInitializeCanvas(UiEntityContext* 
         clonedCanvasEntity = AZ::Utils::LoadObjectFromStream<AZ::Entity>(canvasStream);
     }
 
-    if (clonedCanvasEntity && clonedRootSliceEntity)
+    if (clonedCanvasEntity && childEntitiesLoaded)
     {
         // complete initialization of cloned entities, we assume this is NOT for editor
         // since we only do this when using canvas in game that is already loaded in editor
-        canvasComponent = FixupPostLoad(clonedCanvasEntity, clonedRootSliceEntity, false, entityContext, canvasSize);
+        canvasComponent = FixupPostLoad(clonedCanvasEntity, clonedChildEntities, false, entityContext, canvasSize);
     }
 
     if (canvasComponent)
@@ -3595,25 +3612,14 @@ UiCanvasComponent* UiCanvasComponent::CloneAndInitializeCanvas(UiEntityContext* 
 
 void UiCanvasComponent::DeactivateElements()
 {
-    AZ::SliceComponent::EntityIdSet entities;
-    AZ::SliceComponent* rootSlice;
-    AzFramework::SliceEntityOwnershipServiceRequestBus::EventResult(rootSlice, m_entityContext->GetContextId(),
-        &AzFramework::SliceEntityOwnershipServiceRequests::GetRootSlice);
+    AzFramework::EntityList entities;
+    m_entityContext->GetAllEntities(entities);
 
-    bool result = rootSlice->GetEntityIds(entities);
-    if (result)
+    for (AZ::Entity* entity : entities)
     {
-        for (AZ::EntityId& entityId : entities)
+        if (entity && entity->GetState() == AZ::Entity::State::Active)
         {
-            // Look up the entity by ID, as sometimes one of the entities owns others
-            // that will be destroyed when it's destroyed. Since we store pointers,
-            // those will point to freed memory.
-            AZ::Entity* entity = nullptr;
-            AZ::ComponentApplicationBus::BroadcastResult(entity, &AZ::ComponentApplicationBus::Events::FindEntity, entityId);
-            if (entity && entity->GetState() == AZ::Entity::State::Active)
-            {
-                entity->Deactivate();
-            }
+            entity->Deactivate();
         }
     }
 }
@@ -3836,15 +3842,27 @@ bool UiCanvasComponent::SaveCanvasToStream(AZ::IO::GenericStream& stream, AZ::Da
     UiCanvasFileObject fileObject;
     fileObject.m_canvasEntity = this->GetEntity();
 
-    AzFramework::RootSliceAsset rootSliceAsset;
-    AzFramework::SliceEntityOwnershipServiceRequestBus::EventResult(rootSliceAsset, m_entityContext->GetContextId(),
-        &AzFramework::SliceEntityOwnershipServiceRequestBus::Events::GetRootAsset);
-    fileObject.m_rootSliceEntity = rootSliceAsset->GetEntity();
+    AzFramework::EntityList allEntities;
+    m_entityContext->GetAllEntities(allEntities);
+
+    // All entities are local to the canvas: prefab entities were flattened into
+    // ChildEntities during the canvas upgrade, and PrefabInstances are metadata only.
+    for (AZ::Entity* entity : allEntities)
+    {
+        fileObject.m_childEntities.push_back(entity);
+    }
+
+    // Save the prefab instance metadata (source paths, entity ID maps, and patches)
+    fileObject.m_prefabInstances = m_prefabInstances;
 
     if (!AZ::Utils::SaveObjectToStream<UiCanvasFileObject>(stream, streamType, &fileObject))
     {
         return false;
     }
+
+    // Don't let the fileObject destructor delete these - we don't own them
+    fileObject.m_canvasEntity = nullptr;
+    fileObject.m_childEntities.clear();
 
     return true;
 }
@@ -3989,14 +4007,10 @@ AZ::Entity* UiCanvasComponent::CloneAndAddElementInternal(AZ::Entity* sourceEnti
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-void UiCanvasComponent::GetOrphanedElements(AZ::SliceComponent::EntityList& orphanedEntities)
+void UiCanvasComponent::GetOrphanedElements(AZStd::vector<AZ::Entity*>& orphanedEntities)
 {
-    AZ::SliceComponent::EntityList entities;
-    AZ::SliceComponent* rootSlice;
-    AzFramework::SliceEntityOwnershipServiceRequestBus::EventResult(rootSlice, m_entityContext->GetContextId(),
-        &AzFramework::SliceEntityOwnershipServiceRequests::GetRootSlice);
-
-    rootSlice->GetEntities(entities);
+    AzFramework::EntityList entities;
+    m_entityContext->GetAllEntities(entities);
 
     // We want to quickly check that every UiElement entity is referenced from the canvas.
     // We know that at this point all referenced elements have had FixupPostLoad called but
@@ -4022,9 +4036,8 @@ void UiCanvasComponent::GetOrphanedElements(AZ::SliceComponent::EntityList& orph
                 }
                 else
                 {
-                    // This is some unknown entity. In theory the slice system could create such things but it does
-                    // not appear to.
-                    AZ_Warning("UI", false, "Found entity with no UiElementComponent in a UI canvas root slice.");
+                    // This is some unknown entity.
+                    AZ_Warning("UI", false, "Found entity with no UiElementComponent in a UI canvas entity list.");
                 }
             }
         }
@@ -4067,7 +4080,11 @@ UiCanvasComponent* UiCanvasComponent::CreateCanvasInternal(UiEntityContext* enti
     canvasComponent->m_rootElement = rootEntity->GetId();
     AZ_Assert(rootEntity, "Failed to create root element entity");
 
-    rootEntity->Deactivate(); // so we can add components
+    // Ensure entity is in a state where we can add components
+    if (rootEntity->GetState() == AZ::Entity::State::Active)
+    {
+        rootEntity->Deactivate();
+    }
 
     UiElementComponent* elementComponent = rootEntity->CreateComponent<UiElementComponent>();
     AZ_Assert(elementComponent, "Failed to add UiElementComponent to entity");
@@ -4075,6 +4092,10 @@ UiCanvasComponent* UiCanvasComponent::CreateCanvasInternal(UiEntityContext* enti
     [[maybe_unused]] AZ::Component* transformComponent = rootEntity->CreateComponent<UiTransform2dComponent>();
     AZ_Assert(transformComponent, "Failed to add transform2d component to entity");
 
+    if (rootEntity->GetState() == AZ::Entity::State::Constructed)
+    {
+        rootEntity->Init();
+    }
     rootEntity->Activate();  // re-activate
 
     // init the canvas entity (the canvas entity is not part of the EntityContext so is not automatically initialized)
@@ -4088,7 +4109,7 @@ UiCanvasComponent* UiCanvasComponent::CreateCanvasInternal(UiEntityContext* enti
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 UiCanvasComponent*  UiCanvasComponent::LoadCanvasInternal(const AZStd::string& pathnameToOpen, bool forEditor, const AZStd::string& assetIdPathname, UiEntityContext* entityContext,
-    const AZ::SliceComponent::EntityIdToEntityIdMap* previousRemapTable, AZ::EntityId previousCanvasId)
+    const AZStd::unordered_map<AZ::EntityId, AZ::EntityId>* previousRemapTable, AZ::EntityId previousCanvasId)
 {
     UiCanvasComponent* canvasComponent = nullptr;
 
@@ -4111,22 +4132,18 @@ UiCanvasComponent*  UiCanvasComponent::LoadCanvasInternal(const AZStd::string& p
             if (canvasFileObject)
             {
                 AZ::Entity* canvasEntity = canvasFileObject->m_canvasEntity;
-                AZ::Entity* rootSliceEntity = canvasFileObject->m_rootSliceEntity;
-                AZ_Assert(canvasEntity && rootSliceEntity, "Failed to load canvas");
+                AZ_Assert(canvasEntity, "Failed to load canvas");
 
-                if (canvasEntity && rootSliceEntity)
+                if (canvasEntity)
                 {
-                    // file loaded OK
-
-                    // no need to check if a canvas with this EntityId is already loaded since we are going
-                    // to generate new entity IDs for all entities loaded from the file.
-
-                    // complete initialization of loaded entities
-                    canvasComponent = FixupPostLoad(canvasEntity, rootSliceEntity, forEditor, entityContext, nullptr, previousRemapTable, previousCanvasId);
+                    // Prefab entities are already included in childEntities (flattened during the
+                    // canvas upgrade). PrefabInstances are kept as metadata only.
+                    canvasComponent = FixupPostLoad(canvasEntity, canvasFileObject->m_childEntities, forEditor, entityContext, nullptr, previousRemapTable, previousCanvasId);
                     if (canvasComponent)
                     {
-                        // The canvas size may get reset on the first call to RenderCanvas to set the size to
-                        // viewport size. So we'll recompute again on first render.
+                        // Store prefab tracking data on the canvas component
+                        canvasComponent->m_prefabInstances = AZStd::move(canvasFileObject->m_prefabInstances);
+
                         UiTransformBus::Event(
                             canvasComponent->GetRootElement()->GetId(),
                             &UiTransformBus::Events::SetRecomputeFlags,
@@ -4137,13 +4154,13 @@ UiCanvasComponent*  UiCanvasComponent::LoadCanvasInternal(const AZStd::string& p
                     }
                     else
                     {
-                        // cleanup, don't delete rootSliceEntity, deleting the canvasEntity cleans up the EntityContext and root slice
                         delete canvasEntity;
                     }
                 }
 
-                // UiCanvasFileObject is a simple container for the canvas pointers, its destructor
-                // doesn't destroy the canvas, but we need to delete it nonetheless to avoid leaking.
+                // Prevent destructor from deleting entities we've taken ownership of
+                canvasFileObject->m_canvasEntity = nullptr;
+                canvasFileObject->m_childEntities.clear();
                 delete canvasFileObject;
             }
         }
@@ -4162,21 +4179,24 @@ UiCanvasComponent*  UiCanvasComponent::LoadCanvasInternal(const AZStd::string& p
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 UiCanvasComponent* UiCanvasComponent::FixupReloadedCanvasForEditorInternal(AZ::Entity* newCanvasEntity,
-    AZ::Entity* rootSliceEntity, UiEntityContext* entityContext,
-    Shine::CanvasId existingId, const AZStd::string& existingPathname)
+    AZStd::vector<AZ::Entity*>& childEntities, AZStd::vector<UiPrefabInstance>& prefabInstances,
+    UiEntityContext* entityContext, Shine::CanvasId existingId, const AZStd::string& existingPathname)
 {
-    UiCanvasComponent* newCanvasComponent = FixupPostLoad(newCanvasEntity, rootSliceEntity, true, entityContext);
+    UiCanvasComponent* newCanvasComponent = FixupPostLoad(newCanvasEntity, childEntities, true, entityContext);
     if (newCanvasComponent)
     {
         newCanvasComponent->m_id = existingId;
         newCanvasComponent->m_pathname = existingPathname;
+        // Preserve the prefab instance metadata so it is not lost when the canvas is saved again
+        newCanvasComponent->m_prefabInstances = AZStd::move(prefabInstances);
     }
     return newCanvasComponent;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
-UiCanvasComponent* UiCanvasComponent::FixupPostLoad(AZ::Entity* canvasEntity, AZ::Entity* rootSliceEntity, bool forEditor, UiEntityContext* entityContext, const AZ::Vector2* canvasSize,
-    const AZ::SliceComponent::EntityIdToEntityIdMap* previousRemapTable, AZ::EntityId previousCanvasId)
+////////////////////////////////////////////////////////////////////////////////////////////////////
+UiCanvasComponent* UiCanvasComponent::FixupPostLoad(AZ::Entity* canvasEntity, AZStd::vector<AZ::Entity*>& childEntities, bool forEditor, UiEntityContext* entityContext, const AZ::Vector2* canvasSize,
+    const AZStd::unordered_map<AZ::EntityId, AZ::EntityId>* previousRemapTable, AZ::EntityId previousCanvasId)
 {
     // When we load in game we always generate new entity IDs.
     bool makeNewEntityIds = (forEditor) ? false : true;
@@ -4190,6 +4210,21 @@ UiCanvasComponent* UiCanvasComponent::FixupPostLoad(AZ::Entity* canvasEntity, AZ
         {
             makeNewEntityIds = true;
         }
+
+        // Also check if any child entity IDs conflict with already-registered entities
+        if (!makeNewEntityIds)
+        {
+            for (AZ::Entity* child : childEntities)
+            {
+                AZ::Entity* existing = nullptr;
+                AZ::ComponentApplicationBus::BroadcastResult(existing, &AZ::ComponentApplicationBus::Events::FindEntity, child->GetId());
+                if (existing)
+                {
+                    makeNewEntityIds = true;
+                    break;
+                }
+            }
+        }
     }
 
     UiCanvasComponent* canvasComponent = canvasEntity->FindComponent<UiCanvasComponent>();
@@ -4199,51 +4234,33 @@ UiCanvasComponent* UiCanvasComponent::FixupPostLoad(AZ::Entity* canvasEntity, AZ
         return nullptr;     // unlikely to happen but perhaps possible if a non-canvas file was opened
     }
 
-    // Initialize the entity context for the new canvas and init and activate all the entities
-    // in the root slice
+    // Initialize the entity context for the new canvas
     canvasComponent->m_entityContext = entityContext;
     canvasComponent->m_entityContext->InitUiContext();
 
     // Load atlases before initializing child components
     canvasComponent->LoadAtlases();
-    bool isLoadingRootEntitySuccessful = false;
 
     if (previousRemapTable)
     {
-        // We are reloading a canvas and we want to use the same entity ID mapping (from editor entity to game entity) as in the previously
-        // loaded canvas. The code below is similar to what HandleLoadedRootSliceEntity does for remapping except that if the existing
-        // mapping table already contains an entry for an editor entity ID it will use the existing mapping
-        AZ::SliceComponent* newRootSlice = rootSliceEntity->FindComponent<AZ::SliceComponent>();
-
+        // We are reloading a canvas and we want to use the same entity ID mapping
         AZ::SerializeContext* context = nullptr;
         AZ::ComponentApplicationBus::BroadcastResult(context, &AZ::ComponentApplicationBus::Events::GetSerializeContext);
         AZ_Assert(context, "No serialization context found");
 
-        AZ::SliceComponent::InstantiatedContainer entityContainer(false);
-        newRootSlice->GetEntities(entityContainer.m_entities);
-
         canvasComponent->m_editorToGameEntityIdMap = *previousRemapTable;
-        ReuseOrGenerateNewIdsAndFixRefs(&entityContainer, canvasComponent->m_editorToGameEntityIdMap, context);
 
-        AzFramework::SliceEntityOwnershipServiceRequestBus::EventResult(isLoadingRootEntitySuccessful,
-            canvasComponent->m_entityContext->GetContextId(),
-            &AzFramework::SliceEntityOwnershipServiceRequestBus::Events::HandleRootEntityReloadedFromStream, rootSliceEntity, false, nullptr);
-        if (!isLoadingRootEntitySuccessful)
-        {
-            return nullptr;
-        }
+        // Remap entity IDs in child entities, reusing existing mappings
+        ReuseOrGenerateNewIdsAndFixRefs(&childEntities, canvasComponent->m_editorToGameEntityIdMap, context);
     }
-    else
+
+    // Load entities into the ownership service (with ID remapping if needed for game mode)
+    bool entitiesLoaded = canvasComponent->m_entityContext->HandleLoadedEntities(
+        childEntities, makeNewEntityIds && !previousRemapTable, &canvasComponent->m_editorToGameEntityIdMap);
+    if (!entitiesLoaded)
     {
-        // we are not reloading a canvas so we let the EntityContext HandleLoadedRootSliceEntity do the entity ID remapping as usual
-        AzFramework::SliceEntityOwnershipServiceRequestBus::EventResult(isLoadingRootEntitySuccessful,
-            canvasComponent->m_entityContext->GetContextId(),
-            &AzFramework::SliceEntityOwnershipServiceRequestBus::Events::HandleRootEntityReloadedFromStream, rootSliceEntity,
-            makeNewEntityIds, &canvasComponent->m_editorToGameEntityIdMap);
-        if (!isLoadingRootEntitySuccessful)
-        {
-            return nullptr;
-        }
+        AZ_Error("UI", false, "Failed to load entities into the UI entity context.");
+        return nullptr;
     }
 
     // For the canvas entity itself, handle ID mapping and initialization
