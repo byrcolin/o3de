@@ -86,6 +86,7 @@
 
 # SIG-Content UI Editor ownership area
 /Gems/LyShine*/ @o3de/sig-content-maintainers
+/Gems/Shine*/ @o3de/sig-content-maintainers
 
 # SIG Content Scripting ownership area
 /Gems/ScriptCanvas*/ @o3de/sig-content-maintainers
